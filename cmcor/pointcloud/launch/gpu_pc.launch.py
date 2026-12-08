@@ -29,6 +29,10 @@ def generate_launch_description():
                             ([{'max_frame_gap': LaunchConfiguration('max_frame_gap'),
                                'flow_consistency_pixels': LaunchConfiguration('flow_consistency_pixels'),
                                'min_votes': LaunchConfiguration('min_votes'),
+                               'edited_cable_only_flow': LaunchConfiguration('edited_cable_only_flow'),
+                               'recovery_drop_fraction': LaunchConfiguration('recovery_drop_fraction'),
+                               'recovery_window_frames': LaunchConfiguration('recovery_window_frames'),
+                               'recovery_dilation_pixels': LaunchConfiguration('recovery_dilation_pixels'),
                                'session_queue_size': LaunchConfiguration('session_queue_size')}] if mode == 'multi' else []), output='screen')
     publisher = Node(package='cable_pointcloud', executable='pointcloud_publisher', output='screen',
                      parameters=[{'output_reliability': LaunchConfiguration('cloud_reliability')}])
@@ -37,6 +41,10 @@ def generate_launch_description():
         DeclareLaunchArgument('max_frame_gap', default_value='0.5'),
         DeclareLaunchArgument('flow_consistency_pixels', default_value='1.5'),
         DeclareLaunchArgument('min_votes', default_value='1'),
+        DeclareLaunchArgument('edited_cable_only_flow', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('recovery_drop_fraction', default_value='0.15'),
+        DeclareLaunchArgument('recovery_window_frames', default_value='20'),
+        DeclareLaunchArgument('recovery_dilation_pixels', default_value='5'),
         DeclareLaunchArgument('session_queue_size', default_value='300'),
         DeclareLaunchArgument('project_root', default_value='/workspace/cmcor'),
         DeclareLaunchArgument('topic_prefix', default_value='/cable_camera'),

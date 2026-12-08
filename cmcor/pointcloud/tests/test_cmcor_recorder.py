@@ -31,6 +31,8 @@ class Harness:
         self.temp = tempfile.TemporaryDirectory()
         self.mp = FakeMotion()
         self.messages = []
+        self.masks = []
+        self.next_grasp_inputs = []
         self.clouds = {'legacy': [], 'raw': [], 'edited': []}
         self.computing = True
         self.lock = threading.Lock()
@@ -46,6 +48,10 @@ class Harness:
         return Recorder.result_mask(self, mp)
     def publish_result(self, target, mask, publishers, color):
         return Recorder.publish_result(self, target, mask, publishers, color)
+    def publish_mask(self, target, mask, mode):
+        self.masks.append((target[0], mode, mask.copy()))
+    def publish_next_grasp(self, target, mask, matched):
+        self.next_grasp_inputs.append((target[0], mask.copy(), len(matched)))
     def request_target_mask(self, target):
         self.requested_target = target
         if isinstance(self.foreground, Exception):
@@ -76,6 +82,10 @@ class RecorderTest(unittest.TestCase):
         self.assertEqual(raw.header, edited.header)
         self.assertEqual(raw.header.frame_id, 'camera')
         self.assertEqual(h.clouds['legacy'][0], raw)
+        self.assertEqual([(stamp, mode) for stamp, mode, _ in h.masks],
+                         [(frames[-1][0], 'raw'), (frames[-1][0], 'edited')])
+        self.assertEqual(h.next_grasp_inputs[0][0], frames[-1][0])
+        np.testing.assert_array_equal(h.next_grasp_inputs[0][1], h.foreground)
         np.testing.assert_array_equal(decode_cloud(raw)[1][0], [255,40,40])
         np.testing.assert_array_equal(decode_cloud(edited)[1][0], [0,220,255])
         self.assertEqual(h.mp.image_buffer[0]['rgb_image'][0,0].tolist(), [3, 2, 1])
@@ -90,6 +100,7 @@ class RecorderTest(unittest.TestCase):
         Recorder.compute(h, frames, states)
         self.assertEqual(len(h.clouds['raw']), 1)
         self.assertFalse(h.clouds['edited'])
+        self.assertFalse(h.next_grasp_inputs)
         self.assertTrue(any('raw retained' in m for m in h.messages))
         self.assertFalse(h.computing)
     def test_unmatched_states_do_not_publish(self):

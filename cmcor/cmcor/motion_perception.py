@@ -168,10 +168,16 @@ class MotionPerception():
             self.gripper_depth = json_dict["gripper_depth"]
         assert(len(self.ee_point_buffer) == len(self.action_buffer))
         self.load_correlation_images_from_disk(folder)
+        rgb_folder = os.path.join(folder, "rgb")
+        depth_folder = os.path.join(folder, "depth")
+        if not os.path.isdir(rgb_folder):
+            rgb_folder = folder
+        if not os.path.isdir(depth_folder):
+            depth_folder = folder
         idx = 0
-        rgb_path = os.path.join(folder, "rgb_{:08d}.png".format(idx))
+        rgb_path = os.path.join(rgb_folder, "rgb_{:08d}.png".format(idx))
         arm_path = os.path.join(folder, "arm_{:08d}.png".format(idx))
-        depth_path = os.path.join(folder, "depth_{:08d}.png".format(idx))
+        depth_path = os.path.join(depth_folder, "depth_{:08d}.png".format(idx))
         foreground_path = os.path.join(
             folder, "foreground_mask_{:08d}.png".format(idx))
         while os.path.isfile(rgb_path):
@@ -195,9 +201,9 @@ class MotionPerception():
                 image_dict["foreground_mask"] = foreground_image > 0
             self.image_buffer.append(image_dict)
             idx += 1
-            rgb_path = os.path.join(folder, "rgb_{:08d}.png".format(idx))
+            rgb_path = os.path.join(rgb_folder, "rgb_{:08d}.png".format(idx))
             arm_path = os.path.join(folder, "arm_{:08d}.png".format(idx))
-            depth_path = os.path.join(folder, "depth_{:08d}.png".format(idx))
+            depth_path = os.path.join(depth_folder, "depth_{:08d}.png".format(idx))
             foreground_path = os.path.join(
                 folder, "foreground_mask_{:08d}.png".format(idx))
         assert(len(self.image_buffer) == len(self.action_buffer))

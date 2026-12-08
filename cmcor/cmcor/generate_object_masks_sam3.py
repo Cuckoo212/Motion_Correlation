@@ -189,7 +189,10 @@ def main() -> None:
         else sam3_project / "checkpoints" / "sam3.pt"
     )
     metadata_path = sequence_dir / "actions_gripper.json"
-    rgb_paths = sorted(sequence_dir.glob("rgb_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].png"))
+    rgb_folder = sequence_dir / "rgb"
+    if not rgb_folder.is_dir():
+        rgb_folder = sequence_dir
+    rgb_paths = sorted(rgb_folder.glob("rgb_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].png"))
 
     if not sequence_dir.is_dir():
         raise FileNotFoundError(f"CMCor sequence directory not found: {sequence_dir}")

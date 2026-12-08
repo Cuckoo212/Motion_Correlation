@@ -59,7 +59,7 @@ def print_rates(summary, *, final=False):
           f"skipped={summary['skipped_pairs']} (run average)", flush=True)
 
 
-def main(source, on_cloud=None, stop_event=None, mask_requests=None, on_requested_mask=None):
+def main(source, on_cloud=None, stop_event=None, mask_requests=None, on_requested_mask=None, on_mask=None):
     args = parse_args()
     if args.receive_timeout <= 0:
         raise ValueError('receive-timeout must be positive')
@@ -139,6 +139,8 @@ def main(source, on_cloud=None, stop_event=None, mask_requests=None, on_requeste
             publish_started = time.monotonic()
             if on_cloud is not None:
                 on_cloud(metadata, points, colors)
+            if on_mask is not None:
+                on_mask(metadata, mask, depth)
             publish_done = time.monotonic()
             publish_ms = (publish_done - publish_started) * 1000.
             publish_gap_ms = ((publish_done - previous_publish) * 1000.

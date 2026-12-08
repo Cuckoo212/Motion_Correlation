@@ -15,7 +15,9 @@ from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
-from .cmcor_recorder import Recorder
+from .ros_nodes import binary_mask_message
+from .cable_segments import split_foreground, vote_segments
+from .cmcor_recorder import EDITED_OVERLAY_BGR, RAW_OVERLAY_BGR, Recorder, save_mask_overlay
 
 
 def warp_mask(mask, valid, forward, backward, tolerance):
@@ -51,10 +53,18 @@ class MultiRecorder(Recorder):
         self.declare_parameter('max_frame_gap', 0.5)
         self.declare_parameter('flow_consistency_pixels', 1.5)
         self.declare_parameter('min_votes', 1)
+        self.declare_parameter('edited_cable_only_flow', True)
+        self.declare_parameter('recovery_drop_fraction', 0.15)
+        self.declare_parameter('recovery_window_frames', 20)
+        self.declare_parameter('recovery_dilation_pixels', 5)
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                          durability=DurabilityPolicy.VOLATILE)
         self.multi_raw_pub = self.create_publisher(PointCloud2, '/cable_camera/cmcor_multi_points_raw', qos)
         self.multi_edited_pub = self.create_publisher(PointCloud2, '/cable_camera/cmcor_multi_points_edited', qos)
+        self.multi_mask_publishers = {
+            mode: self.create_publisher(Image, f'/cable_camera/cmcor_multi_mask_{mode}', qos)
+            for mode in ('raw', 'edited')
+        }
         self.create_subscription(String, '/cable_interaction/phase_event', self.on_phase, 100)
         self.create_service(Trigger, '/cable_interaction/start_multigrasp_session', self.start_session)
         self.create_service(Trigger, '/cable_interaction/finish_multigrasp_session', self.finish_session)
@@ -105,7 +115,7 @@ class MultiRecorder(Recorder):
                         if kind == 'frame':
                             stamp, fid, rgb, depth, matrix = value
                             i = s['frame_count']
-                            rgb_name, depth_name = f'rgb_{i:08d}.png', f'depth_{i:08d}.png'
+                            rgb_name, depth_name = f'rgb/rgb_{i:08d}.png', f'depth/depth_{i:08d}.png'
                             if not cv2.imwrite(str(s['folder'] / rgb_name), rgb) or not cv2.imwrite(str(s['folder'] / depth_name), depth):
                                 raise IOError('cannot save RGB-D frame')
                             frames.write(json.dumps(dict(stamp_ns=stamp, frame_id=fid, rgb=rgb_name,
@@ -134,7 +144,8 @@ class MultiRecorder(Recorder):
             folder = root / ('multi-' + time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
             try:
                 folder.mkdir(parents=True)
-                (folder / 'rounds').mkdir()
+                for name in ('rgb', 'depth', 'rounds'):
+                    (folder / name).mkdir()
             except OSError as exc:
                 res.message = f'cannot create session directory: {exc}'
                 return res
@@ -202,6 +213,9 @@ class MultiRecorder(Recorder):
             shutil.move(str(source), str(target))
             round_record.update(target_stamp_ns=matched[-1][0][0], folder=str(target.relative_to(s['folder'])))
         return target
+
+    def is_first_round(self):
+        return self.active_round == 1
 
     def compute(self, frames, states):
         try:
@@ -287,6 +301,38 @@ class MultiRecorder(Recorder):
                     if self.session is s:
                         self.session = None
 
+    def recover_edited(self, item, previous_mask, frame_index, frames, get_foreground,
+                       drop, window, kernel, events):
+        current = int(item['edited'].sum())
+        pending = item.get('recovery')
+        if pending is None:
+            before = int(previous_mask.sum())
+            if before and (before-current) / before >= drop:
+                item['recovery'] = (frame_index-1, previous_mask,
+                                    min(frame_index-1+window, len(frames)-1))
+                pending = item['recovery']
+        if pending is None or frame_index < pending[2]:
+            return
+        anchor_frame, seed, _ = item.pop('recovery')
+        event = dict(round=item['round'], anchor_frame=anchor_frame, restart_frame=frame_index,
+                     seed_pixels=int(seed.sum()), optical_flow_pixels=current)
+        events.append(event)
+        try:
+            foreground = get_foreground()
+        except (TimeoutError, ValueError) as exc:
+            event.update(status='sam3_unavailable', error=str(exc))
+            self.get_logger().warning(f'Edited recovery skipped at frame {frame_index}: {exc}')
+            return
+        labels, _, _ = split_foreground(foreground)
+        recovered, hits = vote_segments(seed, labels, kernel, min_votes=1)
+        event.update(recovered_pixels=int(recovered.sum()), segments=hits)
+        if event['recovered_pixels'] <= current:
+            event['status'] = 'kept_optical_flow'
+            return
+        item['edited'] = recovered
+        item['valid_edited'] = np.ones_like(recovered)
+        event['status'] = 'restarted'
+
     def fuse(self, s, result):
         frames = [json.loads(x) for x in (s['folder'] / 'frames.jsonl').read_text().splitlines()]
         if not frames:
@@ -309,20 +355,71 @@ class MultiRecorder(Recorder):
         votes_needed = int(self.get_parameter('min_votes').value)
         if tolerance <= 0 or votes_needed <= 0:
             raise ValueError('invalid consistency threshold or minimum votes')
+        drop = float(self.get_parameter('recovery_drop_fraction').value)
+        window = int(self.get_parameter('recovery_window_frames').value)
+        radius = int(self.get_parameter('recovery_dilation_pixels').value)
+        if not 0 < drop <= 1 or window < 0 or radius < 0:
+            raise ValueError('invalid edited recovery parameters')
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*radius+1, 2*radius+1))
+        events = []
+        result['edited_recovery'] = dict(drop_fraction=drop, window_frames=window,
+                                         dilation_pixels=radius, events=events)
+        cable_only = bool(self.get_parameter('edited_cable_only_flow').value)
+        edited_available = all(r['edited'] for r in rounds)
+        edited_flow = dict(mode='cable_only_rgb' if cable_only else 'full_rgb',
+                           masked_pairs=0, fallback_pairs=0, sam3_failed_frames=[])
+        result['edited_flow'] = edited_flow
         active = []
         prev = None
+        previous_cable_rgb = None
         for i, f in enumerate(frames):
             rgb = cv2.imread(str(s['folder'] / f['rgb']), cv2.IMREAD_COLOR)
             if rgb is None:
                 raise ValueError('missing session RGB')
+            foreground = None
+            foreground_error = None
+
+            def get_foreground():
+                nonlocal foreground, foreground_error
+                if foreground_error is not None:
+                    raise foreground_error
+                if foreground is None:
+                    try:
+                        foreground = self.request_target_mask((f['stamp_ns'], f['frame_id'], rgb, None, None))
+                    except (TimeoutError, ValueError) as exc:
+                        foreground_error = exc
+                        raise
+                return foreground
+
+            cable_rgb = None
+            if cable_only and edited_available and (active or i in entries):
+                try:
+                    cable_rgb = np.where(get_foreground()[..., None], rgb, 0)[..., ::-1].copy()
+                except (TimeoutError, ValueError) as exc:
+                    edited_flow['sam3_failed_frames'].append(i)
+                    self.get_logger().warning(f'Edited flow SAM3 unavailable at frame {i}: {exc}')
+
             if active:
                 # The predictor returns source-to-destination flow, in RGB input order.
                 forward = self.mp.of_predictor.flow(prev[..., ::-1].copy(), rgb[..., ::-1].copy())
                 backward = self.mp.of_predictor.flow(rgb[..., ::-1].copy(), prev[..., ::-1].copy())
+                edited_forward, edited_backward = forward, backward
+                if cable_only and edited_available:
+                    if previous_cable_rgb is not None and cable_rgb is not None:
+                        edited_forward = self.mp.of_predictor.flow(previous_cable_rgb, cable_rgb)
+                        edited_backward = self.mp.of_predictor.flow(cable_rgb, previous_cable_rgb)
+                        edited_flow['masked_pairs'] += 1
+                    else:
+                        edited_flow['fallback_pairs'] += 1
                 for item in active:
                     item['raw'], item['valid_raw'] = warp_mask(item['raw'], item['valid_raw'], forward, backward, tolerance)
                     if item['edited'] is not None:
-                        item['edited'], item['valid_edited'] = warp_mask(item['edited'], item['valid_edited'], forward, backward, tolerance)
+                        previous_mask = item['edited']
+                        item['edited'], item['valid_edited'] = warp_mask(
+                            previous_mask, item['valid_edited'], edited_forward, edited_backward, tolerance)
+                        if window:
+                            self.recover_edited(item, previous_mask, i, frames, get_foreground,
+                                                drop, window, kernel, events)
             for r in entries.get(i, []):
                 folder = s['folder'] / r['folder']
                 raw = cv2.imread(str(folder / 'cmcor_mask_raw.png'), cv2.IMREAD_GRAYSCALE)
@@ -332,6 +429,7 @@ class MultiRecorder(Recorder):
                 active.append(dict(round=r['number'], raw=raw > 0, edited=edited > 0 if edited is not None else None,
                                    valid_raw=np.ones(raw.shape, bool), valid_edited=np.ones(raw.shape, bool)))
             prev = rgb
+            previous_cable_rgb = cable_rgb
         final = frames[-1]
         depth = cv2.imread(str(s['folder'] / final['depth']), cv2.IMREAD_UNCHANGED)
         if depth is None or depth.shape != prev.shape[:2] or depth.dtype != np.uint16:
@@ -339,6 +437,7 @@ class MultiRecorder(Recorder):
         target = (final['stamp_ns'], final['frame_id'], prev, depth, np.asarray(final['camera_matrix']))
         result.update(final_stamp_ns=final['stamp_ns'], frame_count=len(frames), flow_backend=self.mp.of_predictor.backend,
                       max_frame_gap=max_gap, flow_consistency_pixels=tolerance, min_votes=votes_needed)
+        frame_suffix = Path(final['rgb']).stem.removeprefix('rgb_')
         for mode in ('raw', 'edited'):
             selected = [a for a in active if a[mode] is not None]
             if not selected or (mode == 'edited' and len(selected) != len(active)):
@@ -347,11 +446,8 @@ class MultiRecorder(Recorder):
             votes = sum((a[mode].astype(np.uint16) for a in selected))
             valid = sum((a['valid_'+mode].astype(np.uint16) for a in selected))
             mask = (votes >= votes_needed) & (valid >= votes_needed)
-            for a in selected:
-                cv2.imwrite(str(s['folder'] / f"round_{a['round']:04d}_{mode}_warped.png"), a[mode].astype(np.uint8)*255)
-                cv2.imwrite(str(s['folder'] / f"round_{a['round']:04d}_{mode}_valid.png"), a['valid_'+mode].astype(np.uint8)*255)
             if mode == 'edited':
-                foreground = self.request_target_mask(target)
+                foreground = foreground if foreground is not None else self.request_target_mask(target)
                 cv2.imwrite(str(s['folder'] / 'final_sam3_foreground.png'), foreground.astype(np.uint8)*255)
                 mask &= foreground
             cv2.imwrite(str(s['folder'] / f'final_{mode}_mask.png'), mask.astype(np.uint8)*255)
@@ -360,6 +456,10 @@ class MultiRecorder(Recorder):
             pub, color = ((self.multi_raw_pub, (255, 160, 0)) if mode == 'raw' else
                           (self.multi_edited_pub, (0, 255, 80)))
             result[mode] = dict(points=self.publish_result(target, mask, (pub,), color), rounds=len(selected))
+            self.multi_mask_publishers[mode].publish(binary_mask_message(target[0], target[1], mask))
+            overlay_color = RAW_OVERLAY_BGR if mode == 'raw' else EDITED_OVERLAY_BGR
+            save_mask_overlay(s['folder'] / f'final_{mode}_overlay_{frame_suffix}.png',
+                              prev, mask, overlay_color, self.get_logger())
 
 
 def main():

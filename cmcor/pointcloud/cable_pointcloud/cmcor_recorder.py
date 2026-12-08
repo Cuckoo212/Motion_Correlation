@@ -11,17 +11,35 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+from geometry_msgs.msg import PointStamped
 from sensor_msgs.msg import Image, CameraInfo, PointCloud2
 from std_msgs.msg import String, Bool
 from std_srvs.srv import Trigger
 from .rgbd_transport import FramePairer, decode_image
 from .geometry import depth_mask_to_points
-from .ros_nodes import cloud_message
+from .ros_nodes import binary_mask_message, cloud_message, point_message
 
 
 def ns(stamp):
     return stamp.sec * 1000000000 + stamp.nanosec
 
+
+EDITED_OVERLAY_BGR = (80, 255, 0)
+RAW_OVERLAY_BGR = (0, 160, 255)
+
+
+def save_mask_overlay(path, bgr, mask, color, logger):
+    """Save a BGR preview with 45% color opacity inside the foreground."""
+    foreground = mask.astype(bool)
+    overlay = bgr.copy()
+    overlay[foreground] = np.rint(
+        0.55 * bgr[foreground] + 0.45 * np.asarray(color)
+    ).astype(np.uint8)
+    try:
+        if not cv2.imwrite(str(path), overlay):
+            logger.error(f'Failed to save mask overlay: {path}')
+    except cv2.error as exc:
+        logger.error(f'Failed to save mask overlay: {path}: {exc}')
 
 class Recorder(Node):
     def __init__(self):
@@ -55,6 +73,12 @@ class Recorder(Node):
         self.pub = self.create_publisher(PointCloud2, '/cable_camera/cmcor_points', cloud_qos)
         self.raw_pub = self.create_publisher(PointCloud2, '/cable_camera/cmcor_points_raw', cloud_qos)
         self.edited_pub = self.create_publisher(PointCloud2, '/cable_camera/cmcor_points_edited', cloud_qos)
+        self.mask_publishers = {
+            mode: self.create_publisher(Image, f'/cable_camera/cmcor_mask_{mode}', cloud_qos)
+            for mode in ('raw', 'edited')
+        }
+        self.next_grasp_pub = self.create_publisher(
+            PointStamped, '/cable_interaction/next_grasp_point', cloud_qos)
         mask_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
         self.mask_request_pub = self.create_publisher(Image, '/cable_interaction/sam3_target_request', mask_qos)
         self.mask_condition = threading.Condition()
@@ -74,6 +98,31 @@ class Recorder(Node):
         self.create_service(Trigger, '/cable_interaction/abort_recording', self.abort)
         self.create_timer(.2, self.send_heartbeat)
         self.create_timer(.5, self.watchdog)
+
+    def is_first_round(self):
+        return True
+
+    def publish_mask(self, target, mask, mode):
+        self.mask_publishers[mode].publish(binary_mask_message(target[0], target[1], mask))
+
+    def publish_next_grasp(self, target, mask, matched):
+        if not self.is_first_round() or not mask.any():
+            return
+        from cmcor.grasp_segment_sampler import GraspSegmentSampler
+
+        previous = np.median([state[2] for _, state in matched if state[1] >= 0], axis=0)
+        sampler = GraspSegmentSampler()
+        sampler.add_previous_grasp(previous)
+        sampler.set_input_images(target[3], target[4], mask.astype(np.float32))
+        result = sampler.sample_grasp()
+        if result is None:
+            self.report('next grasp unavailable: no valid candidate')
+            return
+        (point, _, _), _ = result
+        if not np.isfinite(point).all() or point[2] <= 0:
+            self.report('next grasp unavailable: invalid camera point')
+            return
+        self.next_grasp_pub.publish(point_message(target[0], target[1], point))
 
     def report(self, text):
         self.get_logger().info(text)
@@ -268,11 +317,13 @@ class Recorder(Node):
         root.mkdir(parents=True, exist_ok=True)
         folder = root / (time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8])
         folder.mkdir()
+        for kind in ('rgb', 'depth'):
+            (folder / kind).mkdir()
         actions, positions, stamps = [], [], []
         for index, ((stamp, _, rgb, depth, _), (_, action, point)) in enumerate(matched):
-            if not cv2.imwrite(str(folder / f'rgb_{index:08d}.png'), rgb):
+            if not cv2.imwrite(str(folder / 'rgb' / f'rgb_{index:08d}.png'), rgb):
                 raise IOError('Failed to save RGB frame')
-            if not cv2.imwrite(str(folder / f'depth_{index:08d}.png'), depth):
+            if not cv2.imwrite(str(folder / 'depth' / f'depth_{index:08d}.png'), depth):
                 raise IOError('Failed to save depth frame')
             actions.append(action)
             positions.append(point.tolist())
@@ -317,6 +368,7 @@ class Recorder(Node):
             if not cv2.imwrite(str(sequence / 'cmcor_mask.png'), raw_mask * 255):
                 raise IOError('Failed to save legacy CMCor mask')
             raw_points = self.publish_result(target, raw_mask, (self.raw_pub, self.pub), (255, 40, 40))
+            self.publish_mask(target, raw_mask, 'raw')
             self.report(f'raw completed: frames={len(frames)} matched={len(matched)} action_frames={counts} points={raw_points} sequence={sequence}')
             try:
                 foreground = self.request_target_mask(target)
@@ -331,7 +383,14 @@ class Recorder(Node):
                 if not cv2.imwrite(str(sequence / 'cmcor_mask_edited.png'), edited_mask * 255):
                     raise IOError('Failed to save foreground CMCor mask')
                 edited_points = self.publish_result(target, edited_mask, (self.edited_pub,), (0, 220, 255))
+                save_mask_overlay(sequence / 'cmcor_mask_edited_overlay.png', target[2],
+                                  edited_mask, EDITED_OVERLAY_BGR, self.get_logger())
+                self.publish_mask(target, edited_mask, 'edited')
                 self.report(f'edited completed: points={edited_points} sequence={sequence}')
+                try:
+                    self.publish_next_grasp(target, edited_mask, matched)
+                except Exception as exc:
+                    self.get_logger().error(f'Next grasp sampling failed: {exc}')
             except Exception as exc:
                 self.get_logger().error(f'Foreground CMCor failed; raw result retained: {exc}')
                 self.report(f'edited failed; raw retained: {exc}')

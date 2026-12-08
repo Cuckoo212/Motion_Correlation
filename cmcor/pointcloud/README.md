@@ -155,6 +155,9 @@ ros2 launch cable_pointcloud gpu_pc.launch.py
 ```bash
 bash -c 'trap "exit 0" INT TERM; while true; do ros2 launch cable_pointcloud gpu_pc.launch.py; echo "进程已退出，立即重启…"; done'
 ```
+```bash
+bash -c 'trap "exit 0" INT TERM; while true; do ros2 launch cable_pointcloud gpu_pc.launch.py cmcor_mode:=multi; echo "进程已退出，立即重启…"; done'
+```
 
 
 一次启动 SAM3 直接订阅计算、点云发布和 CMCor 采集节点；GPU 无需桌面窗口，在 Mini PC 的机器人 RViz 查看点云。

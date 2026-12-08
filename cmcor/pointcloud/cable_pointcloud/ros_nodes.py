@@ -2,10 +2,34 @@
 import sys
 import queue
 import threading
+import time
+import cv2
 import numpy as np
 import rclpy
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from geometry_msgs.msg import PointStamped
 from sensor_msgs.msg import PointCloud2, PointField, Image
+
+
+def stamp_message(message, stamp_ns, frame_id):
+    message.header.frame_id = frame_id
+    message.header.stamp.sec, message.header.stamp.nanosec = divmod(int(stamp_ns), 10**9)
+    return message
+
+
+def point_message(stamp_ns, frame_id, point):
+    message = stamp_message(PointStamped(), stamp_ns, frame_id)
+    message.point.x, message.point.y, message.point.z = map(float, point)
+    return message
+
+
+def binary_mask_message(stamp_ns, frame_id, mask):
+    message = stamp_message(Image(), stamp_ns, frame_id)
+    message.height, message.width = mask.shape
+    message.encoding = 'mono8'
+    message.step = message.width
+    message.data = ((mask > 0).astype(np.uint8) * 255).tobytes()
+    return message
 
 
 def cloud_message(metadata, points, colors):
@@ -52,6 +76,28 @@ def inference_main():
     rclpy.init(args=sys.argv)
     node = rclpy.create_node('sam3_pointcloud')
     pub = node.create_publisher(PointCloud2, '/cable_pointcloud/internal', qos_profile_sensor_data)
+    first_grasp_pub = node.create_publisher(
+        PointStamped, '/cable_interaction/first_grasp_point',
+        QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
+    from .first_grasp import find_first_grasps
+
+    next_grasp_update = 0.
+
+    def publish_first_grasp(metadata, mask, depth):
+        nonlocal next_grasp_update
+        now = time.monotonic()
+        if now < next_grasp_update or not first_grasp_pub.get_subscription_count():
+            return
+        next_grasp_update = now + .5
+        try:
+            candidates, _, _ = find_first_grasps(
+                mask, depth, np.asarray(metadata['camera_info']['camera_matrix']))
+            if candidates:
+                first_grasp_pub.publish(point_message(
+                    metadata['timestamp_ns'], metadata['frame_id'], candidates[0]['camera_point_m']))
+        except (ValueError, KeyError, cv2.error, np.linalg.LinAlgError) as exc:
+            node.get_logger().warning(f'First grasp candidate skipped: {exc}')
+
     mask_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
     mask_pub = node.create_publisher(Image, '/cable_interaction/sam3_target_mask', mask_qos)
     mask_requests = queue.Queue(maxsize=1)
@@ -106,7 +152,8 @@ def inference_main():
         thread.start()
         node.get_logger().info('Direct RGB-D subscriptions active; SAM3 consumes latest paired frame in memory')
         main(source, on_cloud=lambda metadata, points, colors: pub.publish(cloud_message(metadata, points, colors)),
-             stop_event=stop_event, mask_requests=mask_requests, on_requested_mask=publish_requested_mask)
+             stop_event=stop_event, mask_requests=mask_requests, on_requested_mask=publish_requested_mask,
+             on_mask=publish_first_grasp)
     finally:
         sys.argv = original
         stop_event.set()
