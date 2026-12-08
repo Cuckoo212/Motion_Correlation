@@ -52,6 +52,52 @@ def trace(skeleton, start, crossing_zone, xyz, distance_m, clearance_m):
                 stopped_at_crossing=truncated, path_xy=[list(p[::-1]) for p in path]), None
 
 
+def inward_grasp_points(skeleton, crossing_zone, xyz, candidate, step_m=.01, max_m=.30, clearance_m=.01):
+    """Follow the original endpoint trace inward; stop at any ambiguity or crossing."""
+    path = [(int(y), int(x)) for x, y in candidate['path_xy']]
+    if not path or step_m <= 0 or max_m <= 0:
+        return []
+    visited = set(path)
+    h, w = skeleton.shape
+    while not crossing_zone[path[-1]]:
+        y, x = path[-1]
+        ahead = []
+        for dy, dx in NEIGHBORS:
+            yy, xx = y + dy, x + dx
+            if 0 <= yy < h and 0 <= xx < w and skeleton[yy, xx] and (yy, xx) not in visited:
+                if dy and dx and (skeleton[y, xx] or skeleton[yy, x]):
+                    continue
+                ahead.append((yy, xx))
+        if len(ahead) != 1:
+            break
+        nxt = ahead[0]
+        distance = np.linalg.norm(xyz[nxt] - xyz[path[-1]])
+        if not np.isfinite(distance) or distance > .015:
+            break
+        visited.add(nxt)
+        path.append(nxt)
+        if len(path) > h*w:
+            break
+    coords = np.asarray([xyz[p] for p in path], dtype=float)
+    if not np.isfinite(coords).all():
+        return []
+    arc = np.concatenate(([0.], np.cumsum(np.linalg.norm(np.diff(coords, axis=0), axis=1))))
+    # Maintain clearance from crossings and ambiguous endings; never skip branches.
+    available = arc[-1] - clearance_m
+    start = float(candidate['grasp_arc_length_m'])
+    output = []
+    for distance in np.arange(step_m, max_m + step_m / 2, step_m):
+        target = start + distance
+        if target > available + 1e-9:
+            break
+        index = int(np.searchsorted(arc, target, side='left'))
+        if index <= 0 or index >= len(arc) or arc[index] <= arc[index-1]:
+            break
+        fraction = (target - arc[index-1]) / (arc[index] - arc[index-1])
+        output.append((coords[index-1] + fraction * (coords[index] - coords[index-1])).tolist())
+    return output
+
+
 def has_depth_continuation(path_xy, depth):
     """Check for a near-depth ridge beyond an apparent skeleton endpoint."""
     path = np.asarray(path_xy, dtype=float)
@@ -130,6 +176,7 @@ def find_first_grasps(foreground, depth, camera_matrix, *,
                 entry['rejected'] = 'depth_continues_beyond_endpoint'
             else:
                 entry.update(result)
+                entry['inward_points_camera_m'] = inward_grasp_points(skeleton, zone > 0, xyz, result, clearance_m=clearance_m)
                 pixel = np.asarray(result['pixel_xy'])
                 clearance = min((np.linalg.norm(pixel-[j['x'],j['y']]) for j in junctions),
                                 default=float(max(h,w)))

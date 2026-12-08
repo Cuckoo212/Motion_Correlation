@@ -79,6 +79,9 @@ def inference_main():
     first_grasp_pub = node.create_publisher(
         PointStamped, '/cable_interaction/first_grasp_point',
         QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
+    inward_pub = node.create_publisher(
+        PointCloud2, '/cable_interaction/first_grasp_inward_path',
+        QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
     from .first_grasp import find_first_grasps
 
     next_grasp_update = 0.
@@ -93,6 +96,8 @@ def inference_main():
             candidates, _, _ = find_first_grasps(
                 mask, depth, np.asarray(metadata['camera_info']['camera_matrix']))
             if candidates:
+                points = np.asarray(candidates[0]['inward_points_camera_m'], dtype=np.float32).reshape(-1, 3)
+                inward_pub.publish(cloud_message(metadata, points, None))
                 first_grasp_pub.publish(point_message(
                     metadata['timestamp_ns'], metadata['frame_id'], candidates[0]['camera_point_m']))
         except (ValueError, KeyError, cv2.error, np.linalg.LinAlgError) as exc:
