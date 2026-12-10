@@ -98,6 +98,27 @@ def inward_grasp_points(skeleton, crossing_zone, xyz, candidate, step_m=.01, max
     return output
 
 
+def outward_grasp_points(skeleton, crossing_zone, xyz, candidate, step_m=.01, clearance_m=.01):
+    """Sample the already traced section toward the free end, retaining clearance."""
+    path = [(int(y), int(x)) for x, y in candidate['path_xy']]
+    coords = np.asarray([xyz[p] for p in path], dtype=float)
+    if len(coords) < 2 or not np.isfinite(coords).all():
+        return []
+    arc = np.concatenate(([0.], np.cumsum(np.linalg.norm(np.diff(coords, axis=0), axis=1))))
+    start = float(candidate['grasp_arc_length_m'])
+    output = []
+    for distance in np.arange(step_m, start + step_m / 2, step_m):
+        target = start - distance
+        if target < clearance_m - 1e-9:
+            break
+        index = int(np.searchsorted(arc, target, side='left'))
+        if index <= 0 or index >= len(arc) or arc[index] <= arc[index-1]:
+            break
+        fraction = (target - arc[index-1]) / (arc[index] - arc[index-1])
+        output.append((coords[index-1] + fraction * (coords[index] - coords[index-1])).tolist())
+    return output
+
+
 def has_depth_continuation(path_xy, depth):
     """Check for a near-depth ridge beyond an apparent skeleton endpoint."""
     path = np.asarray(path_xy, dtype=float)
@@ -177,6 +198,7 @@ def find_first_grasps(foreground, depth, camera_matrix, *,
             else:
                 entry.update(result)
                 entry['inward_points_camera_m'] = inward_grasp_points(skeleton, zone > 0, xyz, result, clearance_m=clearance_m)
+                entry['outward_points_camera_m'] = outward_grasp_points(skeleton, zone > 0, xyz, result, clearance_m=clearance_m)
                 pixel = np.asarray(result['pixel_xy'])
                 clearance = min((np.linalg.norm(pixel-[j['x'],j['y']]) for j in junctions),
                                 default=float(max(h,w)))

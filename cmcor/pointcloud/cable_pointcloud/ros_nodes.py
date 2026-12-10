@@ -1,5 +1,6 @@
 """ROS inference, PointCloud2 relay and Mini PC display entry points."""
 import sys
+import json
 import queue
 import threading
 import time
@@ -8,6 +9,7 @@ import numpy as np
 import rclpy
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from geometry_msgs.msg import PointStamped
+from std_msgs.msg import String
 from sensor_msgs.msg import PointCloud2, PointField, Image
 
 
@@ -82,6 +84,9 @@ def inference_main():
     inward_pub = node.create_publisher(
         PointCloud2, '/cable_interaction/first_grasp_inward_path',
         QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
+    candidate_pub = node.create_publisher(
+        String, '/cable_interaction/first_grasp_candidates',
+        QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
     from .first_grasp import find_first_grasps
 
     next_grasp_update = 0.
@@ -96,6 +101,10 @@ def inference_main():
             candidates, _, _ = find_first_grasps(
                 mask, depth, np.asarray(metadata['camera_info']['camera_matrix']))
             if candidates:
+                payload = {'timestamp_ns': int(metadata['timestamp_ns']), 'frame_id': metadata['frame_id'],
+                           'candidates': [{'point': c['camera_point_m'], 'inward': c['inward_points_camera_m'],
+                                           'outward': c['outward_points_camera_m']} for c in candidates]}
+                candidate_pub.publish(String(data=json.dumps(payload, allow_nan=False)))
                 points = np.asarray(candidates[0]['inward_points_camera_m'], dtype=np.float32).reshape(-1, 3)
                 inward_pub.publish(cloud_message(metadata, points, None))
                 first_grasp_pub.publish(point_message(
