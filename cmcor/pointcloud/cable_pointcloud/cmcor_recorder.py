@@ -79,6 +79,8 @@ class Recorder(Node):
         }
         self.next_grasp_pub = self.create_publisher(
             PointStamped, '/cable_interaction/next_grasp_point', cloud_qos)
+        self.next_grasp_candidates_pub = self.create_publisher(
+            String, '/cable_interaction/next_grasp_candidates', cloud_qos)
         mask_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
         self.mask_request_pub = self.create_publisher(Image, '/cable_interaction/sam3_target_request', mask_qos)
         self.mask_condition = threading.Condition()
@@ -109,6 +111,7 @@ class Recorder(Node):
         if not self.is_first_round() or not mask.any():
             return
         from cmcor.grasp_segment_sampler import GraspSegmentSampler
+        from .first_grasp import next_grasp_offsets
 
         previous = np.median([state[2] for _, state in matched if state[1] >= 0], axis=0)
         sampler = GraspSegmentSampler()
@@ -118,11 +121,16 @@ class Recorder(Node):
         if result is None:
             self.report('next grasp unavailable: no valid candidate')
             return
-        (point, _, _), _ = result
+        (point, _, _), grasp_mask = result
         if not np.isfinite(point).all() or point[2] <= 0:
             self.report('next grasp unavailable: invalid camera point')
             return
-        self.next_grasp_pub.publish(point_message(target[0], target[1], point))
+        stamp, frame_id, _, depth, matrix = target
+        candidates = [dict(offset_cm=0, point=point.tolist())]
+        candidates.extend(next_grasp_offsets(mask, depth, matrix, point, grasp_mask))
+        payload = dict(timestamp_ns=stamp, frame_id=frame_id, candidates=candidates)
+        self.next_grasp_candidates_pub.publish(String(data=json.dumps(payload, allow_nan=False)))
+        self.next_grasp_pub.publish(point_message(stamp, frame_id, point))
 
     def report(self, text):
         self.get_logger().info(text)

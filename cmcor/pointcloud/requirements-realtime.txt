@@ -14,3 +14,4 @@ pyrealsense2
 
 # CMCor motion correlation uses PCA.
 scikit-learn
+scipy>=1.11,<1.16

@@ -152,15 +152,11 @@ def has_depth_continuation(path_xy, depth):
     return votes >= 5
 
 
-def find_first_grasps(foreground, depth, camera_matrix, *,
-                      distance_m=.05, clearance_m=.01, right_margin_px=22):
-    """Return ranked candidates, all endpoint diagnostics and crossing candidates."""
+def grasp_skeleton(foreground, depth, camera_matrix):
+    """Project the foreground skeleton and mark junction neighborhoods."""
     foreground = np.asarray(foreground, dtype=bool)
     binary = foreground.astype(np.uint8)
     _, skeleton, junctions = split_foreground(foreground)
-    if not skeleton.any():
-        return [], [], []
-    degree = sum(bit.astype(np.uint8) for bit in neighbors(skeleton))
 
     zone = np.zeros_like(binary)
     for junction in junctions:
@@ -181,6 +177,80 @@ def find_first_grasps(foreground, depth, camera_matrix, *,
     xyz = np.full((*depth.shape,3), np.nan)
     xyz[valid] = points
 
+    return skeleton, zone > 0, xyz, junctions
+
+
+def next_grasp_offsets(foreground, depth, camera_matrix, point, grasp_mask):
+    """Sample signed 1 cm offsets along the two branches of the grasp skeleton."""
+    skeleton, crossing, xyz, _ = grasp_skeleton(foreground, depth, camera_matrix)
+    seeds = np.argwhere(skeleton & (grasp_mask > 0) & np.isfinite(xyz).all(axis=2))
+    if not len(seeds):
+        return []
+    distances = np.linalg.norm(xyz[tuple(seeds.T)] - point, axis=1)
+    seed = tuple(seeds[np.argmin(distances)])
+    if crossing[seed] or distances.min() > .015:
+        return []
+
+    height, width = skeleton.shape
+
+    def adjacent(pixel):
+        y, x = pixel
+        return [(y + dy, x + dx) for dy, dx in NEIGHBORS
+                if 0 <= y + dy < height and 0 <= x + dx < width
+                and skeleton[y + dy, x + dx]
+                and (not (dy and dx) or not (skeleton[y, x + dx] or skeleton[y + dy, x]))]
+
+    starts = adjacent(seed)
+    if len(starts) > 2:
+        return []
+
+    paths = []
+    for start in starts:
+        path = [seed]
+        visited = {seed}
+        nxt = start
+        while nxt not in visited and not crossing[nxt]:
+            step = np.linalg.norm(xyz[nxt] - xyz[path[-1]])
+            if not np.isfinite(step) or step > .015:
+                break
+            previous = path[-1]
+            path.append(nxt)
+            visited.add(nxt)
+            ahead = [neighbor for neighbor in adjacent(nxt) if neighbor != previous]
+            if len(ahead) != 1:
+                break
+            nxt = ahead[0]
+        paths.append(path)
+
+    # In a closed loop the two traces revisit the same cable. Split at half its length.
+    closed = len(paths) == 2 and paths[0][1:] == paths[1][:0:-1] and len(paths[0]) > 2
+    if not closed and len(paths) == 2 and set(paths[0][1:]).intersection(paths[1][1:]):
+        return []
+    sides = []
+    for path in paths:
+        coords = xyz[tuple(np.asarray(path).T)]
+        if closed:
+            coords = np.vstack((coords, coords[0]))
+        arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(coords, axis=0), axis=1))]
+        limit = arc[-1] / 2 if closed else arc[-1] - .01
+        # The midpoint of a loop belongs to the first direction only.
+        if closed and sides:
+            limit -= 1e-8
+        offsets = .01 * np.arange(1, int(np.floor((limit + 1e-9) / .01)) + 1)
+        sides.append(np.column_stack([np.interp(offsets, arc, axis) for axis in coords.T]))
+
+    return [dict(offset_cm=sign * (index + 1), point=side[index].tolist())
+            for index in range(max(map(len, sides), default=0))
+            for sign, side in zip((1, -1), sides) if index < len(side)]
+
+
+def find_first_grasps(foreground, depth, camera_matrix, *,
+                      distance_m=.05, clearance_m=.01, right_margin_px=22):
+    """Return ranked candidates, all endpoint diagnostics and crossing candidates."""
+    skeleton, zone, xyz, junctions = grasp_skeleton(foreground, depth, camera_matrix)
+    degree = sum(bit.astype(np.uint8) for bit in neighbors(skeleton))
+    h, w = depth.shape
+
     candidates = []
     for y, x in np.argwhere(skeleton & (degree==1)):
         start = (int(y),int(x))
@@ -190,15 +260,15 @@ def find_first_grasps(foreground, depth, camera_matrix, *,
         elif min(x,y,w-1-x,h-1-y) <= 5 or zone[start]:
             entry['rejected'] = 'near_border_or_crossing'
         else:
-            result, reason = trace(skeleton,start,zone>0,xyz,distance_m,clearance_m)
+            result, reason = trace(skeleton,start,zone,xyz,distance_m,clearance_m)
             if result is None:
                 entry['rejected'] = reason
             elif has_depth_continuation(result['path_xy'],depth):
                 entry['rejected'] = 'depth_continues_beyond_endpoint'
             else:
                 entry.update(result)
-                entry['inward_points_camera_m'] = inward_grasp_points(skeleton, zone > 0, xyz, result, clearance_m=clearance_m)
-                entry['outward_points_camera_m'] = outward_grasp_points(skeleton, zone > 0, xyz, result, clearance_m=clearance_m)
+                entry['inward_points_camera_m'] = inward_grasp_points(skeleton, zone, xyz, result, clearance_m=clearance_m)
+                entry['outward_points_camera_m'] = outward_grasp_points(skeleton, zone, xyz, result, clearance_m=clearance_m)
                 pixel = np.asarray(result['pixel_xy'])
                 clearance = min((np.linalg.norm(pixel-[j['x'],j['y']]) for j in junctions),
                                 default=float(max(h,w)))

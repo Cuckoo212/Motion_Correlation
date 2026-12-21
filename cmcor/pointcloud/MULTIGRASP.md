@@ -41,6 +41,9 @@ GPU launch 可配置 `max_frame_gap`（秒，默认 0.5）、`flow_consistency_p
 
 - `/cable_interaction/first_grasp_point` (`geometry_msgs/msg/PointStamped`) 使用实时 SAM3 前景和对齐深度。存在订阅者时最多每秒更新两次，有合格自由端时发布一个候选。
 - `/cable_interaction/next_grasp_point` (`geometry_msgs/msg/PointStamped`) 在第一轮 edited 分割成功后采样并发布。单轮模式每次扰动都视作一轮独立操作。上一次抓取位置使用有效扰动期间记录的相机坐标系 TCP 中位点。
+- `/cable_interaction/next_grasp_candidates` (`std_msgs/msg/String`) 与原始第二抓取点同时发布。JSON 包含 `timestamp_ns`、`frame_id` 和有序的 `candidates`。每项含 `offset_cm` 和相机坐标系中的米制 `point`（`[x,y,z]`）。原始点的偏移为 0。其余点以原始点对应的骨架像素为起点，按三维弧长依次取 +1、−1、+2、−2 厘米。正负号对应骨架的两个方向。遇到端点、交叉、分叉或深度断点会停止该方向，开放线段留出 1 厘米间距。
 - `/cable_camera/cmcor_mask_raw` 和 `/cable_camera/cmcor_mask_edited` (`sensor_msgs/msg/Image`，`mono8`) 发布每轮参考帧上的二值掩码。会话收尾另发布 `/cable_camera/cmcor_multi_mask_raw` 和 `/cable_camera/cmcor_multi_mask_edited`。
 
 上述话题使用可靠、volatile QoS。抓取位置是消息头所示相机光学坐标系中的米制坐标。使用方应在扰动开始前订阅，并以消息时间戳关联 RGB-D 和当前操作。抓取候选话题本身不发送运动指令。
+
+Mini PC 的自动扰动节点需要在开始录制前订阅第二抓候选，按时间戳及坐标系匹配当前轮次。在释放并抬升后，从实测起始状态按数组顺序调用原有抓取轨迹检测。首个通过检测的候选可交给原有执行流程。候选耗尽后结束当轮。每次失败检查只推进候选索引。
